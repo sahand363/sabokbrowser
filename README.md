@@ -1,27 +1,40 @@
-# Sabok Browser
+<p align="center">
+  <img src="assets/icon.png" width="128" alt="Sabok Browser icon">
+</p>
 
-A tiny Windows browser (Rust + WebView2) that spots video and audio on any page and saves them.
+<h1 align="center">Sabok Browser</h1>
 
-## How it works
-- Uses the WebView2 engine that ships with Windows 10/11, so the exe stays small.
-- Listens to every network response (`WebResourceResponseReceived`, iframes included) and flags
-  `video/*`, `audio/*`, HLS (`.m3u8`) and DASH (`.mpd`) by content type or extension.
-- Segments (`.ts`, `.m4s`) and tiny clips (<150 KB) are ignored; chunked streams are merged into one entry.
-- Click "ذخیره" in the side panel to save into `Downloads\Sabok`.
-  - Direct files are streamed with the page's Referer/Cookie/User-Agent.
-  - HLS: picks the best quality, downloads all segments, decrypts AES-128, joins them.
-    If `ffmpeg.exe` is on PATH or next to `sabok.exe`, the `.ts` is remuxed to `.mp4`.
+<p align="center">
+  A tiny Windows browser that spots video and music on any page and saves it with one click.<br>
+  Rust + WebView2 · MIT
+</p>
+
+---
+
+## Features
+- **Lightweight**: uses the WebView2 (Microsoft Edge) engine that ships with Windows 10/11, so the exe stays small.
+- **Detects media automatically**: every network response is checked (iframes included). Video, audio and HLS (`.m3u8`) streams show up in the side panel.
+- **Right-click a video → "Save this video"**: saves exactly what is playing, even on players that stream through `blob:` URLs.
+- **Skip the ad**: items that are still streaming are marked "● playing". Press **Refresh** after an ad and only what is playing now stays in the list.
+- **YouTube**: opens and plays like normal Edge (fullscreen works). The video you are watching appears in the panel and is saved with [yt-dlp](https://github.com/yt-dlp/yt-dlp), downloaded automatically on first use.
+- **HLS**: picks the best quality, decrypts AES-128, joins segments, and remuxes to `.mp4` when ffmpeg is available.
+- **Choose your folder**: default is your real Downloads folder `\Sabok`; change it from the panel footer. Clicking a finished item opens Explorer with the file selected.
+
+## Optional helpers
+Put these next to `sabok.exe` (or on PATH):
+- `ffmpeg.exe`: needed for YouTube above 360p (merging video + audio) and for turning HLS `.ts` into `.mp4`.
+- `yt-dlp.exe`: fetched automatically into `%LOCALAPPDATA%\Sabok` if missing.
 
 ## Limits
-- DRM-protected content (Netflix, Spotify, Disney+, SAMPLE-AES/Widevine) cannot be saved.
+- DRM-protected content (Netflix, Spotify, Disney+, Widevine/SAMPLE-AES) can't be saved.
 - DASH (`.mpd`) is detected but not downloaded yet.
-- YouTube: separate video/audio streams; may be throttled.
+- Google may refuse sign-in inside embedded browsers; YouTube playback and saving work without signing in.
 
 ## Build
 ```
 cargo build --release
 ```
-Output: `target\release\sabok.exe`. Or push to GitHub: the included workflow builds the exe as an artifact.
+Output: `target\release\sabok.exe`. Every push builds the exe on GitHub Actions (see the Actions tab → artifact `sabok-windows-x64`).
 
 Usage: `sabok.exe [url]`
 

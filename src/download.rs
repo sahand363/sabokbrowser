@@ -62,6 +62,7 @@ pub fn run(m: &Media, dir: &Path, progress: Progress) -> Result<PathBuf, String>
         Kind::Video | Kind::Audio => direct(&c, m, dir, &stem, progress),
         Kind::Hls => hls(&c, &m.url, dir, &stem, progress),
         Kind::Dash => Err("DASH (.mpd) streams are not supported yet".into()),
+        Kind::Youtube => youtube(&m.url, dir, progress),
     }
 }
 
@@ -274,18 +275,149 @@ fn hls(c: &reqwest::blocking::Client, url: &str, dir: &Path, stem: &str, progres
     Ok(path)
 }
 
-fn ffmpeg_cmd() -> std::process::Command {
-    let exe_dir_ff = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("ffmpeg.exe")))
-        .filter(|p| p.exists());
-    let mut cmd = std::process::Command::new(exe_dir_ff.map(|p| p.into_os_string()).unwrap_or_else(|| "ffmpeg".into()));
+/// Where Sabok keeps its own files (WebView2 profile, config, yt-dlp).
+pub fn data_dir() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Sabok")
+}
+
+/// Looks for a helper exe next to sabok.exe, then in Sabok's data folder.
+fn local_tool(name: &str) -> Option<PathBuf> {
+    let beside = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join(name)));
+    [beside, Some(data_dir().join(name))].into_iter().flatten().find(|p| p.exists())
+}
+
+fn hidden(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    #[allow(unused_mut)]
+    let mut cmd = std::process::Command::new(program);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
     cmd
+}
+
+fn on_path(program: &str) -> bool {
+    hidden(program).arg("--version").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+        .status().map(|s| s.success()).unwrap_or(false)
+}
+
+fn ffmpeg_cmd() -> std::process::Command {
+    match local_tool("ffmpeg.exe") {
+        Some(p) => hidden(p),
+        None => hidden("ffmpeg"),
+    }
+}
+
+fn ffmpeg_available() -> bool {
+    local_tool("ffmpeg.exe").is_some() || hidden("ffmpeg").arg("-version").stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null()).status().map(|s| s.success()).unwrap_or(false)
+}
+
+const YTDLP_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
+
+/// Finds yt-dlp, downloading it once into Sabok's data folder when missing.
+fn ensure_ytdlp(progress: Progress) -> Result<PathBuf, String> {
+    if let Some(p) = local_tool("yt-dlp.exe") {
+        return Ok(p);
+    }
+    if on_path("yt-dlp") {
+        return Ok(PathBuf::from("yt-dlp"));
+    }
+    let dir = data_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let c = client(&[])?;
+    let mut resp = c.get(YTDLP_URL).send().map_err(|e| format!("yt-dlp download: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("yt-dlp download: {}", resp.status()));
+    }
+    let total = resp.content_length();
+    let target = dir.join("yt-dlp.exe");
+    let part = dir.join("yt-dlp.exe.part");
+    let mut f = File::create(&part).map_err(|e| e.to_string())?;
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut done = 0u64;
+    loop {
+        let n = resp.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        f.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+        done += n as u64;
+        // Shown as the first 10% of the job.
+        progress(total.map(|t| done as f64 * 10.0 / t as f64).unwrap_or(-1.0), done);
+    }
+    drop(f);
+    std::fs::rename(&part, &target).map_err(|e| e.to_string())?;
+    Ok(target)
+}
+
+/// Saves a YouTube page with yt-dlp (best video + best audio when ffmpeg is around).
+fn youtube(page: &str, dir: &Path, progress: Progress) -> Result<PathBuf, String> {
+    use std::io::BufRead;
+    let ytdlp = ensure_ytdlp(progress)?;
+    let ff = ffmpeg_available();
+    let format = if ff { "bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b" } else { "b[ext=mp4]/b" };
+    let mut cmd = hidden(&ytdlp);
+    cmd.args(["--no-playlist", "--newline", "--encoding", "utf-8", "--no-mtime", "-f", format])
+        .args(["--merge-output-format", "mp4"])
+        .args(["--progress-template", "download:SABOK %(progress._percent_str)s|%(progress.downloaded_bytes)s"])
+        .args(["--print", "after_move:SABOKFILE %(filepath)s"])
+        .arg("-o")
+        .arg(dir.join("%(title).150B [%(id)s].%(ext)s"));
+    if let Some(f) = local_tool("ffmpeg.exe") {
+        cmd.arg("--ffmpeg-location").arg(f);
+    }
+    cmd.arg(page)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("can't start yt-dlp: {e}"))?;
+    let stderr = child.stderr.take();
+    let err_thread = std::thread::spawn(move || {
+        let mut tail = Vec::new();
+        if let Some(e) = stderr {
+            for line in std::io::BufReader::new(e).split(b'\n').flatten() {
+                tail.push(String::from_utf8_lossy(&line).trim().to_string());
+                if tail.len() > 5 {
+                    tail.remove(0);
+                }
+            }
+        }
+        tail
+    });
+    let mut file: Option<PathBuf> = None;
+    let mut parts = 0u32; // video and audio are downloaded one after the other
+    let mut last_pct = 0.0;
+    if let Some(out) = child.stdout.take() {
+        for line in std::io::BufReader::new(out).split(b'\n').flatten() {
+            let line = String::from_utf8_lossy(&line).trim().to_string();
+            if let Some(rest) = line.strip_prefix("SABOK ") {
+                let (pct, bytes) = rest.split_once('|').unwrap_or((rest, ""));
+                let pct: f64 = pct.trim().trim_end_matches('%').trim().parse().unwrap_or(-1.0);
+                if pct >= 0.0 && pct + 5.0 < last_pct {
+                    parts += 1;
+                }
+                if pct >= 0.0 {
+                    last_pct = pct;
+                }
+                let overall = if pct < 0.0 { -1.0 } else if ff { (parts.min(1) as f64 * 50.0 + pct / 2.0).min(99.0) } else { pct.min(99.0) };
+                progress(overall, bytes.trim().parse().unwrap_or(0));
+            } else if let Some(p) = line.strip_prefix("SABOKFILE ") {
+                file = Some(PathBuf::from(p.trim()));
+            }
+        }
+    }
+    let status = child.wait().map_err(|e| e.to_string())?;
+    let tail = err_thread.join().unwrap_or_default();
+    if !status.success() {
+        let msg = tail.iter().rev().find(|l| l.contains("ERROR")).cloned().or_else(|| tail.last().cloned());
+        return Err(msg.unwrap_or_else(|| "yt-dlp failed".into()));
+    }
+    progress(100.0, 0);
+    file.ok_or_else(|| "yt-dlp finished but reported no file".into())
 }
 
 fn remux_to_mp4(ts: &Path, dir: &Path, stem: &str) -> Option<PathBuf> {

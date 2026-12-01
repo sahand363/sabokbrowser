@@ -10,6 +10,8 @@ pub enum Kind {
     Audio,
     Hls,
     Dash,
+    /// A YouTube page, saved through yt-dlp.
+    Youtube,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -85,6 +87,10 @@ pub fn detect(r: &Response) -> Option<Detected> {
     let ct = r.content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
     let ext = path_ext(&u);
     let host = u.host_str().unwrap_or("").to_string();
+    // YouTube's raw streams are split and throttled; the page itself is offered instead (yt-dlp).
+    if host.ends_with("googlevideo.com") {
+        return None;
+    }
 
     // YouTube-like chunked streams: the real format sits in a `mime=` query param.
     let q: HashMap<String, String> = u.query_pairs().into_owned().collect();
@@ -141,7 +147,7 @@ pub fn detect(r: &Response) -> Option<Detected> {
     let url = u.to_string();
 
     let ext = match kind {
-        Kind::Hls | Kind::Dash => "mp4".to_string(),
+        Kind::Hls | Kind::Dash | Kind::Youtube => "mp4".to_string(),
         _ if (VIDEO_EXT.contains(&ext.as_str()) || AUDIO_EXT.contains(&ext.as_str())) && !googlevideo => ext,
         _ => ext_for_mime(&mime).to_string(),
     };
@@ -173,4 +179,35 @@ pub fn safe_name(s: &str) -> String {
         out = "media".into();
     }
     out
+}
+
+/// True for a single HLS/DASH segment; used to tell which playlist is still playing.
+pub fn is_segment(url: &str, content_type: &str) -> bool {
+    let ct = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    if ct == "video/mp2t" || ct == "video/iso.segment" {
+        return true;
+    }
+    url::Url::parse(url)
+        .map(|u| matches!(path_ext(&u).as_str(), "ts" | "m4s"))
+        .unwrap_or(false)
+}
+
+/// Video id when the URL is a YouTube watch, shorts or youtu.be page.
+pub fn youtube_id(page: &str) -> Option<String> {
+    let u = url::Url::parse(page).ok()?;
+    let host = u.host_str()?.trim_start_matches("www.").trim_start_matches("m.").to_string();
+    if host == "youtu.be" {
+        return u.path_segments()?.next().filter(|s| !s.is_empty()).map(String::from);
+    }
+    if host != "youtube.com" && host != "music.youtube.com" {
+        return None;
+    }
+    if u.path() == "/watch" {
+        return u.query_pairs().find(|(k, _)| k == "v").map(|(_, v)| v.into_owned());
+    }
+    let mut seg = u.path_segments()?;
+    match seg.next()? {
+        "shorts" | "live" | "embed" => seg.next().filter(|s| !s.is_empty()).map(String::from),
+        _ => None,
+    }
 }
