@@ -3,10 +3,18 @@
 <head>
 <meta charset="utf-8">
 <style>
-  :root { --bar: 44px; --panel: 340px; --bg:#16181d; --bg2:#1f222a; --fg:#e8e8ea; --mut:#9aa0ab; --acc:#4f8cff; --ok:#3ecf8e; --bad:#ff6b6b; }
+  :root { --tabs: 36px; --bar: 80px; --panel: 340px; --bg:#16181d; --bg2:#1f222a; --fg:#e8e8ea; --mut:#9aa0ab; --acc:#4f8cff; --ok:#3ecf8e; --bad:#ff6b6b; }
   * { box-sizing: border-box; }
   html,body { margin:0; height:100%; background:var(--bg); color:var(--fg); font:13px "Segoe UI", Tahoma, sans-serif; overflow:hidden; user-select:none; }
-  #bar { position:fixed; top:0; left:0; right:0; height:var(--bar); display:flex; gap:6px; align-items:center; padding:0 8px; background:var(--bg2); border-bottom:1px solid #2b2f38; }
+  #tabs { position:fixed; top:0; left:0; right:0; height:var(--tabs); display:flex; align-items:flex-end; gap:2px; padding:0 6px; background:#111317; overflow:hidden; }
+  .tb { display:flex; align-items:center; gap:6px; height:30px; padding:0 8px 0 12px; min-width:60px; max-width:220px; flex:1 1 220px; background:#1a1d24; color:var(--mut); border-radius:8px 8px 0 0; cursor:default; font-size:12px; }
+  .tb:hover { background:#22262e; color:var(--fg); }
+  .tb.on { background:var(--bg2); color:var(--fg); }
+  .tb span { flex:1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; direction:auto; unicode-bidi:plaintext; }
+  .tb b { font-weight:400; width:20px; height:20px; line-height:20px; text-align:center; border-radius:5px; color:var(--mut); font-size:14px; }
+  .tb b:hover { background:#3a3f4b; color:var(--fg); }
+  #plus { height:28px; min-width:28px; margin-bottom:1px; font-size:18px; color:var(--mut); }
+  #bar { position:fixed; top:var(--tabs); left:0; right:0; height:calc(var(--bar) - var(--tabs)); display:flex; gap:6px; align-items:center; padding:0 8px; background:var(--bg2); border-bottom:1px solid #2b2f38; }
   button { background:transparent; color:var(--fg); border:0; height:30px; min-width:30px; border-radius:6px; font-size:15px; cursor:pointer; }
   button:hover { background:#2c313b; }
   #addr { flex:1; height:30px; border-radius:15px; border:1px solid #333845; background:#121419; color:var(--fg); padding:0 14px; font-size:13px; outline:none; user-select:text; }
@@ -43,11 +51,12 @@
   #fpath { flex:1; direction:ltr; text-align:left; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; cursor:pointer; }
   #fpath:hover { color:var(--fg); }
   #foot button { font-size:11px; height:24px; color:var(--acc); }
-  #toast { position:fixed; left:50%; bottom:20px; transform:translateX(-50%); background:#2c313b; color:var(--fg); padding:8px 14px; border-radius:8px; display:none; direction:rtl; max-width:80%; }
+  #toast { position:fixed; left:50%; top:calc(var(--tabs) + 6px); transform:translateX(-50%); z-index:9; line-height:20px; box-shadow:0 4px 14px #0008; background:#2c313b; color:var(--fg); padding:8px 14px; border-radius:8px; display:none; direction:rtl; max-width:80%; }
   .hint { color:var(--mut); font-size:11px; padding:6px 12px; border-bottom:1px solid #2b2f38; line-height:1.7; }
 </style>
 </head>
 <body>
+<div id="tabs"><button id="plus" title="تب جدید (Ctrl+T)" onclick="send({cmd:'newtab'})">+</button></div>
 <div id="bar">
   <button title="Back" onclick="send({cmd:'back'})">&#x2190;</button>
   <button title="Forward" onclick="send({cmd:'fwd'})">&#x2192;</button>
@@ -89,7 +98,20 @@ function refresh() {
   toast(gone.length ? gone.length + ' مورد قدیمی (مثل تبلیغ) حذف شد' : 'همه موارد هنوز فعالن');
 }
 window.sabok = {
-  url(u) { if (document.activeElement !== addr) addr.value = u; },
+  url(u, force) { if (force || document.activeElement !== addr) addr.value = u; },
+  focusAddr() { addr.focus(); },
+  tabs(list, active) {
+    const box = $('#tabs'), plus = $('#plus');
+    box.querySelectorAll('.tb').forEach(e => e.remove());
+    for (const t of list) {
+      const d = document.createElement('div');
+      d.className = 'tb' + (t.id === active ? ' on' : ''); d.title = t.title;
+      d.innerHTML = `<span>${esc(t.title || 'تب جدید')}</span><b title="بستن (Ctrl+W)">×</b>`;
+      d.onmousedown = e => { if (e.button === 1) { send({cmd:'close', id:t.id}); e.preventDefault(); } };
+      d.onclick = e => send(e.target.tagName === 'B' ? {cmd:'close', id:t.id} : {cmd:'tab', id:t.id});
+      box.insertBefore(d, plus);
+    }
+  },
   add(m) {
     if (!count) list.innerHTML = '';
     count++; badge.textContent = count; badge.style.display = 'block';
@@ -130,7 +152,14 @@ window.sabok = {
 };
 function clearAll() { for (const k in last) delete last[k]; count = 0; badge.style.display = 'none'; list.innerHTML = '<div class="empty">لیست خالیه.</div>'; send({cmd:'clear'}); }
 send({cmd:'ready'});
-document.addEventListener('keydown', e => { if (e.ctrlKey && e.key.toLowerCase() === 'l') { addr.focus(); e.preventDefault(); } });
+document.addEventListener('keydown', e => {
+  if (!e.ctrlKey || e.altKey) return;
+  const k = e.key.toLowerCase();
+  if (k === 'l') { addr.focus(); e.preventDefault(); }
+  else if (k === 't' || k === 'w') { send({cmd:'key', k}); e.preventDefault(); }
+  else if (k === 'tab') { send({cmd:'key', k: e.shiftKey ? 'prev' : 'next'}); e.preventDefault(); }
+});
+$('#tabs').addEventListener('dblclick', e => { if (e.target.id === 'tabs') send({cmd:'newtab'}); });
 </script>
 </body>
 </html>

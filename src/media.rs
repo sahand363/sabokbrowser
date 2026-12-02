@@ -211,3 +211,10 @@ pub fn youtube_id(page: &str) -> Option<String> {
         _ => None,
     }
 }
+
+/// True for YouTube's own video traffic: used to show the YouTube item as playing.
+pub fn is_youtube_stream(url: &str) -> bool {
+    url::Url::parse(url)
+        .map(|u| u.host_str().map_or(false, |h| h.ends_with("googlevideo.com")) && u.path().contains("videoplayback"))
+        .unwrap_or(false)
+}

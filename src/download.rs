@@ -18,6 +18,7 @@ pub fn client(headers: &[(String, String)]) -> Result<reqwest::blocking::Client,
     let mut map = reqwest::header::HeaderMap::new();
     for (k, v) in headers {
         let lk = k.to_ascii_lowercase();
+        // "x-sabok-*" entries are private notes (e.g. a cookies file), never sent.
         if !matches!(lk.as_str(), "referer" | "origin" | "cookie" | "user-agent" | "accept-language" | "authorization") {
             continue;
         }
@@ -62,7 +63,14 @@ pub fn run(m: &Media, dir: &Path, progress: Progress) -> Result<PathBuf, String>
         Kind::Video | Kind::Audio => direct(&c, m, dir, &stem, progress),
         Kind::Hls => hls(&c, &m.url, dir, &stem, progress),
         Kind::Dash => Err("DASH (.mpd) streams are not supported yet".into()),
-        Kind::Youtube => youtube(&m.url, dir, progress),
+        Kind::Youtube => {
+            let cookies = m.headers.iter().find(|(k, _)| k == "x-sabok-cookies").map(|(_, v)| v.as_str());
+            let r = youtube(&m.url, dir, cookies, progress);
+            if let Some(c) = cookies {
+                let _ = std::fs::remove_file(c);
+            }
+            r
+        }
     }
 }
 
@@ -318,25 +326,17 @@ fn ffmpeg_available() -> bool {
 }
 
 const YTDLP_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
+const DENO_URL: &str = "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip";
 
-/// Finds yt-dlp, downloading it once into Sabok's data folder when missing.
-fn ensure_ytdlp(progress: Progress) -> Result<PathBuf, String> {
-    if let Some(p) = local_tool("yt-dlp.exe") {
-        return Ok(p);
-    }
-    if on_path("yt-dlp") {
-        return Ok(PathBuf::from("yt-dlp"));
-    }
-    let dir = data_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+/// Downloads `url` to `target`, reporting progress scaled into [from, to] percent.
+fn fetch_to(url: &str, target: &Path, progress: Progress, from: f64, to: f64) -> Result<(), String> {
     let c = client(&[])?;
-    let mut resp = c.get(YTDLP_URL).send().map_err(|e| format!("yt-dlp download: {e}"))?;
+    let mut resp = c.get(url).send().map_err(|e| format!("{url}: {e}"))?;
     if !resp.status().is_success() {
-        return Err(format!("yt-dlp download: {}", resp.status()));
+        return Err(format!("{url}: {}", resp.status()));
     }
     let total = resp.content_length();
-    let target = dir.join("yt-dlp.exe");
-    let part = dir.join("yt-dlp.exe.part");
+    let part = target.with_extension("part");
     let mut f = File::create(&part).map_err(|e| e.to_string())?;
     let mut buf = vec![0u8; 256 * 1024];
     let mut done = 0u64;
@@ -347,27 +347,101 @@ fn ensure_ytdlp(progress: Progress) -> Result<PathBuf, String> {
         }
         f.write_all(&buf[..n]).map_err(|e| e.to_string())?;
         done += n as u64;
-        // Shown as the first 10% of the job.
-        progress(total.map(|t| done as f64 * 10.0 / t as f64).unwrap_or(-1.0), done);
+        progress(total.map(|t| from + done as f64 * (to - from) / t as f64).unwrap_or(-1.0), done);
     }
     drop(f);
-    std::fs::rename(&part, &target).map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_file(target);
+    std::fs::rename(&part, target).map_err(|e| e.to_string())
+}
+
+/// Finds yt-dlp, downloading it once into Sabok's data folder when missing,
+/// and updating our own copy once a week (YouTube changes often).
+fn ensure_ytdlp(progress: Progress) -> Result<PathBuf, String> {
+    if let Some(p) = local_tool("yt-dlp.exe") {
+        let old = std::fs::metadata(&p).and_then(|m| m.modified()).ok()
+            .and_then(|t| t.elapsed().ok())
+            .map_or(false, |age| age > Duration::from_secs(7 * 24 * 3600));
+        if old && p.starts_with(data_dir()) {
+            let _ = hidden(&p).arg("-U").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+            if let Ok(f) = File::options().append(true).open(&p) {
+                let _ = f.set_modified(std::time::SystemTime::now());
+            }
+        }
+        return Ok(p);
+    }
+    if on_path("yt-dlp") {
+        return Ok(PathBuf::from("yt-dlp"));
+    }
+    let dir = data_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let target = dir.join("yt-dlp.exe");
+    fetch_to(YTDLP_URL, &target, progress, 0.0, 10.0)?;
     Ok(target)
 }
 
+/// yt-dlp needs a JavaScript runtime (Deno) to solve YouTube's challenges.
+/// Fetched once (about 40 MB) and unpacked with Windows' built-in tar.
+fn ensure_deno(progress: Progress) -> Option<PathBuf> {
+    if let Some(p) = local_tool("deno.exe") {
+        return Some(p);
+    }
+    if on_path("deno") {
+        return None; // yt-dlp finds it on PATH by itself
+    }
+    let dir = data_dir();
+    std::fs::create_dir_all(&dir).ok()?;
+    let zip = dir.join("deno.zip");
+    fetch_to(DENO_URL, &zip, progress, 10.0, 25.0).ok()?;
+    let ok = hidden("tar").arg("-xf").arg(&zip).arg("-C").arg(&dir).status().map(|s| s.success()).unwrap_or(false);
+    let _ = std::fs::remove_file(&zip);
+    let exe = dir.join("deno.exe");
+    (ok && exe.exists()).then_some(exe)
+}
+
+/// Turns yt-dlp's English errors into a short Persian hint.
+fn explain_ytdlp(err: &str) -> String {
+    let e = err.to_ascii_lowercase();
+    let hint = if e.contains("sign in to confirm") || e.contains("not a bot") {
+        "یوتیوب درخواست رو ربات تشخیص داد. توی همین Sabok وارد حساب یوتیوب/گوگل شو و دوباره ذخیره کن، یا آی‌پی/VPN رو عوض کن."
+    } else if e.contains("requested format is not available") {
+        "این کیفیت در دسترس نیست. ffmpeg.exe رو کنار sabok.exe بذار تا کیفیت بالا هم بیاد."
+    } else if e.contains("private video") || e.contains("members-only") || e.contains("join this channel") {
+        "این ویدیو خصوصی یا مخصوص اعضاست؛ باید داخل Sabok با حسابی که دسترسی داره وارد شی."
+    } else if e.contains("age") && e.contains("confirm") {
+        "ویدیو محدودیت سنی داره؛ داخل Sabok وارد حساب گوگل شو."
+    } else if e.contains("http error 403") {
+        "یوتیوب دسترسی رو بست (403). چند دقیقه بعد دوباره امتحان کن؛ yt-dlp هم خودکار به‌روز می‌شه."
+    } else if e.contains("unable to download") || e.contains("timed out") || e.contains("connection") {
+        "اتصال قطع شد. اینترنت/VPN رو چک کن و دوباره بزن."
+    } else {
+        ""
+    };
+    let short: String = err.trim_start_matches("ERROR:").trim().chars().take(180).collect();
+    if hint.is_empty() { short } else { format!("{hint} ({short})") }
+}
+
 /// Saves a YouTube page with yt-dlp (best video + best audio when ffmpeg is around).
-fn youtube(page: &str, dir: &Path, progress: Progress) -> Result<PathBuf, String> {
+/// `cookies` is a Netscape cookies.txt exported from Sabok's own profile, so a
+/// signed-in session (and its "not a bot" standing) carries over.
+fn youtube(page: &str, dir: &Path, cookies: Option<&str>, progress: Progress) -> Result<PathBuf, String> {
     use std::io::BufRead;
     let ytdlp = ensure_ytdlp(progress)?;
+    let deno = ensure_deno(progress);
     let ff = ffmpeg_available();
     let format = if ff { "bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b" } else { "b[ext=mp4]/b" };
     let mut cmd = hidden(&ytdlp);
-    cmd.args(["--no-playlist", "--newline", "--encoding", "utf-8", "--no-mtime", "-f", format])
+    cmd.args(["--no-playlist", "--newline", "--encoding", "utf-8", "--no-mtime", "--no-warnings", "-f", format])
         .args(["--merge-output-format", "mp4"])
         .args(["--progress-template", "download:SABOK %(progress._percent_str)s|%(progress.downloaded_bytes)s"])
         .args(["--print", "after_move:SABOKFILE %(filepath)s"])
         .arg("-o")
         .arg(dir.join("%(title).150B [%(id)s].%(ext)s"));
+    if let Some(d) = &deno {
+        cmd.arg("--js-runtimes").arg(format!("deno:{}", d.display()));
+    }
+    if let Some(c) = cookies {
+        cmd.arg("--cookies").arg(c);
+    }
     if let Some(f) = local_tool("ffmpeg.exe") {
         cmd.arg("--ffmpeg-location").arg(f);
     }
@@ -381,7 +455,7 @@ fn youtube(page: &str, dir: &Path, progress: Progress) -> Result<PathBuf, String
         if let Some(e) = stderr {
             for line in std::io::BufReader::new(e).split(b'\n').flatten() {
                 tail.push(String::from_utf8_lossy(&line).trim().to_string());
-                if tail.len() > 5 {
+                if tail.len() > 30 {
                     tail.remove(0);
                 }
             }
@@ -413,8 +487,8 @@ fn youtube(page: &str, dir: &Path, progress: Progress) -> Result<PathBuf, String
     let status = child.wait().map_err(|e| e.to_string())?;
     let tail = err_thread.join().unwrap_or_default();
     if !status.success() {
-        let msg = tail.iter().rev().find(|l| l.contains("ERROR")).cloned().or_else(|| tail.last().cloned());
-        return Err(msg.unwrap_or_else(|| "yt-dlp failed".into()));
+        let msg = tail.iter().find(|l| l.starts_with("ERROR")).cloned().or_else(|| tail.last().cloned());
+        return Err(explain_ytdlp(&msg.unwrap_or_else(|| "yt-dlp failed".into())));
     }
     progress(100.0, 0);
     file.ok_or_else(|| "yt-dlp finished but reported no file".into())

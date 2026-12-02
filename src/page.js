@@ -77,4 +77,17 @@
   window.addEventListener('scroll', hide, true);
   window.addEventListener('blur', hide);
   window.addEventListener('keydown', (e) => { if (e.key === 'Escape') hide(); }, true);
+
+  // Browser shortcuts while the page has focus.
+  if (isTop) {
+    window.addEventListener('keydown', (e) => {
+      if (!e.ctrlKey || e.altKey) return;
+      const k = e.key.toLowerCase();
+      const m = k === 't' ? 't' : k === 'w' ? 'w' : k === 'l' ? 'l' : k === 'tab' ? (e.shiftKey ? 'prev' : 'next') : null;
+      if (!m) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      post({ cmd: 'key', k: m });
+    }, true);
+  }
 })();
